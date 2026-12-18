@@ -41,15 +41,17 @@ TOPKS = range(3, 100)       # candidates taken per column
 
 @njit(parallel=True, fastmath=True, cache=True)
 def _min_dist_numba(test, bank):
-    """Euclidean distance from each test vector to its nearest bank vector."""
+    """Euclidean distance + index of the nearest bank vector per test vector."""
     n, d = test.shape
     m = bank.shape[0]
     out = np.empty(n, dtype=np.float32)
+    idx = np.empty(n, dtype=np.int64)                # NEW
     BIG = np.float32(3.0e38)     # finite on purpose: fastmath assumes no inf
     BLOCK = 32
 
     for i in prange(n):
         best = BIG               # best squared distance so far
+        best_j = 0               # NEW
         for j in range(m):
             s = np.float32(0.0)
             k = 0
@@ -63,28 +65,31 @@ def _min_dist_numba(test, bank):
                 k = end
             if s < best:
                 best = s
+                best_j = j       # NEW
         out[i] = np.sqrt(best)
-    return out
+        idx[i] = best_j          # NEW
+    return out, idx
 
 
 def inference_deep_knn(test, bank):
-    """Returns (scores, elapsed_seconds)."""
+    """Returns (scores, nn_indices, elapsed_seconds)."""
     if N_THREADS is not None:
         nb.set_num_threads(N_THREADS)
     _min_dist_numba(test[:2], bank[:2])      # JIT warm-up, not timed
 
     n = test.shape[0]
     scores = np.empty(n, dtype=np.float32)
+    nn_idx = np.empty(n, dtype=np.int64)     # NEW
     start = perf_counter()
     pbar = tqdm(total=n, unit="pt", desc="  Deep k-NN") if tqdm else None
     for s in range(0, n, CHUNK_SIZE):
         e = min(s + CHUNK_SIZE, n)
-        scores[s:e] = _min_dist_numba(test[s:e], bank)
+        scores[s:e], nn_idx[s:e] = _min_dist_numba(test[s:e], bank)
         if pbar is not None:
             pbar.update(e - s)
     if pbar is not None:
         pbar.close()
-    return scores, perf_counter() - start
+    return scores, nn_idx, perf_counter() - start
 
 
 @njit(parallel=True, cache=True)
@@ -93,10 +98,12 @@ def candidate_dist(test, bank, order, vals, k):
     n, d = test.shape
     m = bank.shape[0]
     out = np.empty(n, dtype=np.float32)
+    idx = np.empty(n, dtype=np.int64)                # NEW
     count = np.empty(n, dtype=np.int64)
     for i in prange(n):
         seen = np.zeros(m, dtype=np.bool_)
         best = np.inf
+        best_r = -1                                  # NEW
         c = 0
         for j in range(d):
             x = test[i, j]
@@ -116,14 +123,17 @@ def candidate_dist(test, bank, order, vals, k):
                     for t in range(d):
                         diff = test[i, t] - bank[r, t]
                         s += diff * diff
-                    best = min(best, s)
+                    if s < best:         # NEW: track the winning row too
+                        best = s
+                        best_r = r
         out[i] = np.sqrt(best)
+        idx[i] = best_r
         count[i] = c
-    return out, count
+    return out, idx, count
 
 
 def inference_columnwise(test, bank, ks):
-    """Yields (k, scores, seconds incl. sorting, share of bank checked)."""
+    """Yields (k, scores, nn_indices, seconds incl. sorting, share of bank checked)."""
     start = perf_counter()
     order = np.ascontiguousarray(np.argsort(bank, axis=0).T)
     vals = np.ascontiguousarray(np.take_along_axis(bank, order.T, axis=0).T)
@@ -136,15 +146,17 @@ def inference_columnwise(test, bank, ks):
         if pbar is not None:
             pbar.set_postfix(k=k)
         scores = np.empty(n, dtype=np.float32)
+        nn_idx = np.empty(n, dtype=np.int64)             # NEW
         count = np.empty(n, dtype=np.int64)
         start = perf_counter()
         for i in range(0, n, CHUNK_SIZE):
             e = min(i + CHUNK_SIZE, n)
-            scores[i:e], count[i:e] = candidate_dist(test[i:e], bank, order, vals, k)
+            scores[i:e], nn_idx[i:e], count[i:e] = candidate_dist(
+                test[i:e], bank, order, vals, k)
             if pbar is not None:
                 pbar.update(e - i)
         sec = sort_time + perf_counter() - start
-        yield k, scores, sec, float(count.mean() / len(bank))
+        yield k, scores, nn_idx, sec, float(count.mean() / len(bank))
     if pbar is not None:
         pbar.close()
 
@@ -188,11 +200,30 @@ def save_mask(preds, shape, path):
         plt.imsave(path, mask, cmap="gray", vmin=0, vmax=1)
 
 
+def diff_stats(d, miss, group, scale, suffix):
+    """Miss rate and mean differences (all points / missed points only)
+    for the test points selected by the boolean mask `group`."""
+    dg, mg = d[group], miss[group]
+    n_miss = int(mg.sum())
+    nan = float("nan")
+    return {
+        f"miss_rate{suffix}": float(mg.mean()) if mg.size else nan,
+        f"mean_distance_diff_all{suffix}": float(dg.mean()) if dg.size else nan,
+        f"mean_distance_diff_missed{suffix}": float(dg[mg].mean()) if n_miss else nan,
+        f"mean_score_diff_all{suffix}": float(dg.mean() / scale) if dg.size else nan,
+        f"mean_score_diff_missed{suffix}": float(dg[mg].mean() / scale) if n_miss else nan,
+    }
+
+
 if __name__ == "__main__":
     mask_dir = os.path.join(OUT_DIR, "masks")
     os.makedirs(mask_dir if SAVE_MASKS else OUT_DIR, exist_ok=True)
     score_dir = os.path.join(OUT_DIR, "scores")
     os.makedirs(score_dir, exist_ok=True)
+    dist_diff_dir = os.path.join(OUT_DIR, "differences", "distance")
+    score_diff_dir = os.path.join(OUT_DIR, "differences", "score")
+    os.makedirs(dist_diff_dir, exist_ok=True)
+    os.makedirs(score_diff_dir, exist_ok=True)
 
     labels = np.load(LABELS_PATH)
     bank = np.load(BANK_PATH).astype(np.float32)
@@ -206,18 +237,27 @@ if __name__ == "__main__":
     if test.shape[0] != labels.size:
         raise ValueError("features and labels must match 1:1")
     y = labels.ravel()
+    anomaly_fraction = float(np.mean(y == 1))
+
+    # NEW: point groups for the breakdown (all / normal / anomaly)
+    groups = {"": np.ones(len(y), dtype=bool),
+              "_normal": (y == 0),
+              "_anomaly": (y == 1)}
 
     results = []
     for name in SCALERS:
         print(f"\n=== Scaler: {name} ===")
         bank_s, test_s = (np.ascontiguousarray(a, dtype=np.float32)
                           for a in apply_scaler(name, bank, test))
-        exact, exact_time = inference_deep_knn(test_s, bank_s)
-        runs = [("exact", exact, exact_time, 1.0)]
-        runs += [(f"column_top{k}", sc, sec, share) for k, sc, sec, share
+        exact, exact_idx, exact_time = inference_deep_knn(test_s, bank_s)
+        runs = [("exact", exact, exact_idx, exact_time, 1.0)]
+        runs += [(f"column_top{k}", sc, ix, sec, share) for k, sc, ix, sec, share
                  in inference_columnwise(test_s, bank_s, TOPKS)]
 
-        for method, scores, infer_time, share in runs:
+        exact64 = exact.astype(np.float64)
+        score_range = max(exact64.max() - exact64.min(), 1e-12)
+
+        for method, scores, nn_idx, infer_time, share in runs:
             roc, pr = evaluate(scores, y)
             f1, acc, preds = f1_acc_at_tnr95(scores, y)
             np.save(os.path.join(score_dir, f"scores_{name}_{method}.npy"),
@@ -225,13 +265,41 @@ if __name__ == "__main__":
             if SAVE_MASKS:
                 save_mask(preds, labels.shape,
                           os.path.join(mask_dir, f"mask_{name}_{method}.png"))
-            results.append({
+
+            d = scores.astype(np.float64) - exact64          # approx - exact
+            # NEW: a miss = distance differs from the exact one (ties and
+            # duplicate bank vectors are not counted as misses)
+            miss = ~np.isclose(scores, exact, rtol=1e-4)
+
+            if method != "exact":
+                pd.DataFrame({"test_index": np.arange(len(d)),
+                              "distance_diff": d,
+                              "missed": miss.astype(np.int8)}).to_csv(
+                    os.path.join(dist_diff_dir,
+                                 f"distance_diff_{name}_{method}.csv"),
+                    index=False, float_format="%.6g")
+                pd.DataFrame({"test_index": np.arange(len(d)),
+                              "score_diff": d / score_range,
+                              "missed": miss.astype(np.int8)}).to_csv(
+                    os.path.join(score_diff_dir,
+                                 f"score_diff_{name}_{method}.csv"),
+                    index=False, float_format="%.6g")
+
+            row = {
                 "scaler": name, "method": method, "roc_auc": roc, "pr_auc": pr,
                 "f1_tnr95": f1, "accuracy_tnr95": acc,
-                "exact_match": float(np.mean(np.isclose(scores, exact, rtol=1e-4))),
-                "flagged_fraction": float(preds.mean()),
-                "bank_checked": share, "infer_time_s": round(infer_time, 4)})
-            print(results[-1])
+                "anomaly_fraction_true": anomaly_fraction,
+                "nn_index_accuracy": float(np.mean(nn_idx == exact_idx)),
+                "exact_match": float(1.0 - miss.mean()),
+            }
+            # NEW: miss rate + mean diffs (all / missed), overall and per label
+            for suffix, g in groups.items():
+                row.update(diff_stats(d, miss, g, score_range, suffix))
+            row.update({"flagged_fraction": float(preds.mean()),
+                        "bank_checked": share,
+                        "infer_time_s": round(infer_time, 4)})
+            results.append(row)
+            print(row)
 
     df = pd.DataFrame(results)
     df.to_csv(os.path.join(OUT_DIR, "knn_results.csv"), index=False)
