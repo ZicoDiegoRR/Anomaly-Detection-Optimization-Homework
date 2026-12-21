@@ -33,7 +33,7 @@ CHUNK_SIZE = 2000            # points per parallel batch
 LABELS_PATH = "AgriFood_labels.npy"
 BANK_PATH = "our_AgriFood_memory_bank.npy"
 FEATURES_PATH = "our_AgriFoodall_features.npy"
-OUT_DIR = "benchmark_results_knn_only_100"
+OUT_DIR = "benchmark_results_knn_only_100_mean"
 SAVE_MASKS = True            # binary mask PNGs when labels are 2D/3D
 SCALERS = ["None"]
 TOPKS = range(3, 100)       # candidates taken per column
@@ -93,46 +93,64 @@ def inference_deep_knn(test, bank):
 
 
 @njit(parallel=True, cache=True)
-def candidate_dist(test, bank, order, vals, k):
-    """order[j] / vals[j]: bank row ids / values sorted by column j."""
+def candidate_dist(test, bank, order, vals, k, agreement=False):
+    """order[j] / vals[j]: bank row ids / values sorted by column j.
+    agreement=False: score = distance to the nearest candidate (1-NN).
+    agreement=True : score = mean distance to the min(k, #candidates)
+                     nearest candidates found by the column-wise search."""
     n, d = test.shape
     m = bank.shape[0]
+    kk = min(k, m) if agreement else 1          # size of the kept top list
     out = np.empty(n, dtype=np.float32)
-    idx = np.empty(n, dtype=np.int64)                # NEW
+    idx = np.empty(n, dtype=np.int64)
     count = np.empty(n, dtype=np.int64)
     for i in prange(n):
         seen = np.zeros(m, dtype=np.bool_)
-        best = np.inf
-        best_r = -1                                  # NEW
+        topd = np.full(kk, np.inf)              # kk smallest squared distances, ascending
+        topi = np.full(kk, -1, dtype=np.int64)  # their bank rows
         c = 0
         for j in range(d):
             x = test[i, j]
             hi = np.searchsorted(vals[j], x)
             lo = hi - 1
-            for _ in range(min(k, m)):   # walk outwards to the k closest values
+            for _ in range(min(k, m)):          # walk outwards to the k closest values
                 if hi >= m or (lo >= 0 and x - vals[j, lo] <= vals[j, hi] - x):
                     r = order[j, lo]
                     lo -= 1
                 else:
                     r = order[j, hi]
                     hi += 1
-                if not seen[r]:          # each record is checked only once
+                if not seen[r]:                 # each record is checked only once
                     seen[r] = True
                     c += 1
                     s = 0.0
                     for t in range(d):
                         diff = test[i, t] - bank[r, t]
                         s += diff * diff
-                    if s < best:         # NEW: track the winning row too
-                        best = s
-                        best_r = r
-        out[i] = np.sqrt(best)
-        idx[i] = best_r
+                    if s < topd[kk - 1]:        # insert into the sorted top list
+                        p = kk - 1
+                        while p > 0 and topd[p - 1] > s:
+                            topd[p] = topd[p - 1]
+                            topi[p] = topi[p - 1]
+                            p -= 1
+                        topd[p] = s
+                        topi[p] = r
+        if agreement:
+            tot = 0.0
+            v = 0
+            for q in range(kk):
+                if topd[q] < np.inf:            # fewer than kk candidates is possible
+                    tot += np.sqrt(topd[q])
+                    v += 1
+            out[i] = tot / v
+        else:
+            out[i] = np.sqrt(topd[0])
+        idx[i] = topi[0]
         count[i] = c
     return out, idx, count
 
 
-def inference_columnwise(test, bank, ks):
+def inference_columnwise(test, bank, ks, agreement = False):
     """Yields (k, scores, nn_indices, seconds incl. sorting, share of bank checked)."""
     start = perf_counter()
     order = np.ascontiguousarray(np.argsort(bank, axis=0).T)
@@ -152,7 +170,7 @@ def inference_columnwise(test, bank, ks):
         for i in range(0, n, CHUNK_SIZE):
             e = min(i + CHUNK_SIZE, n)
             scores[i:e], nn_idx[i:e], count[i:e] = candidate_dist(
-                test[i:e], bank, order, vals, k)
+                test[i:e], bank, order, vals, k, agreement)
             if pbar is not None:
                 pbar.update(e - i)
         sec = sort_time + perf_counter() - start
@@ -253,6 +271,8 @@ if __name__ == "__main__":
         runs = [("exact", exact, exact_idx, exact_time, 1.0)]
         runs += [(f"column_top{k}", sc, ix, sec, share) for k, sc, ix, sec, share
                  in inference_columnwise(test_s, bank_s, TOPKS)]
+        runs += [(f"column_top{k}_mean", sc, ix, sec, share) for k, sc, ix, sec, share
+                 in inference_columnwise(test_s, bank_s, TOPKS, True)]
 
         exact64 = exact.astype(np.float64)
         score_range = max(exact64.max() - exact64.min(), 1e-12)
